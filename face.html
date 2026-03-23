@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>顔の向きで環境音</title>
+</head>
+<body>
+
+<h1>顔を横に向けると外の音が強くなる</h1>
+<button id="startButton">開始</button>
+
+<video id="video" autoplay playsinline muted style="width:600px;"></video>
+
+<script type="module">
+import {
+  FilesetResolver,
+  FaceLandmarker
+} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.mjs";
+
+const video = document.getElementById("video");
+const startButton = document.getElementById("startButton");
+
+// 👇ここ変更（雨＋街）
+const rain = new Audio("./sounds/rain.mp3");
+const city = new Audio("./sounds/city.mp3");
+
+rain.loop = true;
+city.loop = true;
+
+rain.volume = 0;
+city.volume = 0;
+
+let faceLandmarker;
+let running = false;
+let lastTime = -1;
+
+function clamp(v, min, max){
+  return Math.min(Math.max(v, min), max);
+}
+
+function map(v, a, b, c, d){
+  return c + (clamp((v-a)/(b-a),0,1))*(d-c);
+}
+
+// 顔の横向き検出
+function getTurn(landmarks){
+  const nose = landmarks[1];
+  const left = landmarks[234];
+  const right = landmarks[454];
+
+  const center = (left.x + right.x)/2;
+  const width = Math.abs(right.x - left.x);
+
+  const offset = Math.abs(nose.x - center)/width;
+
+  return clamp(map(offset, 0.02, 0.25, 0, 1),0,1);
+}
+
+async function setupCamera(){
+  const stream = await navigator.mediaDevices.getUserMedia({video:true});
+  video.srcObject = stream;
+
+  return new Promise(r=>{
+    video.onloadedmetadata = ()=>{
+      video.play();
+      r();
+    }
+  });
+}
+
+async function start(){
+  const vision = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm"
+  );
+
+  faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+    baseOptions: {
+      modelAssetPath:
+        "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+    },
+    runningMode: "VIDEO",
+    numFaces: 1
+  });
+
+  await setupCamera();
+
+  // 👇音開始（クリック後なのでOK）
+  await rain.play();
+  await city.play();
+
+  running = true;
+  loop();
+}
+
+function loop(){
+  if(!running) return;
+
+  if(video.currentTime !== lastTime){
+    lastTime = video.currentTime;
+
+    const result = faceLandmarker.detectForVideo(video, performance.now());
+
+    if(result.faceLandmarks.length > 0){
+      const turn = getTurn(result.faceLandmarks[0]);
+
+      // 👇ここがグラデーション
+      rain.volume = turn;        // 横向くほど雨
+      city.volume = turn * 0.6;  // 街は少し控えめ
+
+    }else{
+      rain.volume = 0;
+      city.volume = 0;
+    }
+  }
+
+  requestAnimationFrame(loop);
+}
+
+startButton.onclick = start;
+</script>
+
+</body>
+</html>

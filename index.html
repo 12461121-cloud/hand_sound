@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>手を近づけると環境音が聞こえる</title>
+  <style>
+    body {
+      margin: 0;
+      font-family: sans-serif;
+      background: #111;
+      color: #fff;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 16px;
+      padding: 24px;
+    }
+
+    h1 {
+      font-size: 24px;
+      margin: 0;
+    }
+
+    p {
+      margin: 0;
+      line-height: 1.7;
+      color: #ddd;
+      max-width: 720px;
+    }
+
+    button {
+      font-size: 16px;
+      padding: 12px 20px;
+      border: none;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+
+    .stage {
+      position: relative;
+      width: min(90vw, 720px);
+      aspect-ratio: 16 / 9;
+      background: #000;
+      border-radius: 16px;
+      overflow: hidden;
+    }
+
+    video, canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1); /* 鏡みたいに見せる */
+    }
+
+    .panel {
+      width: min(90vw, 720px);
+      background: #1c1c1c;
+      border-radius: 16px;
+      padding: 16px;
+      box-sizing: border-box;
+    }
+
+    .meter-wrap {
+      margin-top: 10px;
+      width: 100%;
+      height: 18px;
+      background: #333;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .meter {
+      width: 0%;
+      height: 100%;
+      background: linear-gradient(90deg, #4fc3f7, #81c784);
+      transition: width 0.08s linear;
+    }
+
+    .small {
+      font-size: 14px;
+      color: #bbb;
+      margin-top: 8px;
+    }
+
+    .status {
+      font-size: 18px;
+      margin-top: 8px;
+    }
+  </style>
+</head>
+<body>
+  <h1>手を近づけると外の環境音が聞こえる</h1>
+  <p>
+    最初に「開始」ボタンを押すと、カメラと音が有効になります。
+    手がカメラに近づくほど、小鳥の声や街の音が大きくなります。
+  </p>
+
+  <button id="startButton">開始</button>
+
+  <div class="stage">
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <div class="panel">
+    <div id="status" class="status">待機中</div>
+    <div class="meter-wrap">
+      <div id="meter" class="meter"></div>
+    </div>
+    <div class="small">
+      近さ 0% → 遠い / 100% → とても近い
+    </div>
+  </div>
+
+  <script type="module">
+    import {
+      FilesetResolver,
+      HandLandmarker
+    } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.mjs";
+
+    const startButton = document.getElementById("startButton");
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    const statusEl = document.getElementById("status");
+    const meterEl = document.getElementById("meter");
+
+    const birds = new Audio("./sounds/birds.mp3");
+    const city = new Audio("./sounds/city.mp3");
+
+    birds.loop = true;
+    city.loop = true;
+
+    birds.volume = 0;
+    city.volume = 0;
+
+    let handLandmarker = null;
+    let running = false;
+    let lastVideoTime = -1;
+    let smoothedCloseness = 0;
+
+    function resizeCanvas() {
+      canvas.width = video.videoWidth || 1280;
+      canvas.height = video.videoHeight || 720;
+    }
+
+    function clamp(value, min, max) {
+      return Math.min(Math.max(value, min), max);
+    }
+
+    function map(value, inMin, inMax, outMin, outMax) {
+      const t = clamp((value - inMin) / (inMax - inMin), 0, 1);
+      return outMin + (outMax - outMin) * t;
+    }
+
+    async function createHandLandmarker() {
+      statusEl.textContent = "手の検出モデルを読み込み中…";
+
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm"
+      );
+
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        numHands: 1,
+        minHandDetectionConfidence: 0.5,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5
+      });
+    }
+
+    async function setupCamera() {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: "user",
+          width: { ideal: 1280 },
+          height: { ideal: 720 }
+        },
+        audio: false
+      });
+
+      video.srcObject = stream;
+
+      return new Promise((resolve) => {
+        video.onloadedmetadata = () => {
+          video.play();
+          resizeCanvas();
+          resolve();
+        };
+      });
+    }
+
+    async function startAudio() {
+      // ブラウザの自動再生制限対策のため、
+      // ボタンクリック後に再生開始する
+      await birds.play().catch(() => {});
+      await city.play().catch(() => {});
+    }
+
+    function drawLandmarks(landmarks) {
+      ctx.fillStyle = "#7CFFB2";
+
+      for (const point of landmarks) {
+        const x = (1 - point.x) * canvas.width;
+        const y = point.y * canvas.height;
+
+        ctx.beginPath();
+        ctx.arc(x, y, 5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    function getClosenessFromLandmarks(landmarks) {
+      // 手全体の見かけサイズで「近さ」を近似
+      const xs = landmarks.map((p) => p.x);
+      const ys = landmarks.map((p) => p.y);
+
+      const minX = Math.min(...xs);
+      const maxX = Math.max(...xs);
+      const minY = Math.min(...ys);
+      const maxY = Math.max(...ys);
+
+      const width = maxX - minX;
+      const height = maxY - minY;
+      const area = width * height;
+
+      // 手が画面内で大きく見えるほど近い
+      // 値は環境差があるので、必要なら後で微調整
+      const closeness = map(area, 0.015, 0.16, 0, 1);
+
+      return clamp(closeness, 0, 1);
+    }
+
+    function updateSound(closeness) {
+      // なめらかに変化させる
+      smoothedCloseness = smoothedCloseness * 0.82 + closeness * 0.18;
+
+      birds.volume = clamp(smoothedCloseness * 0.9, 0, 1);
+      city.volume = clamp(smoothedCloseness * 0.6, 0, 1);
+
+      const percent = Math.round(smoothedCloseness * 100);
+      meterEl.style.width = percent + "%";
+      statusEl.textContent = `近さ：${percent}%`;
+    }
+
+    function clearCanvas() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+
+    async function predict() {
+      if (!running) return;
+
+      if (video.readyState >= 2) {
+        if (video.currentTime !== lastVideoTime) {
+          lastVideoTime = video.currentTime;
+
+          const nowInMs = performance.now();
+          const results = handLandmarker.detectForVideo(video, nowInMs);
+
+          clearCanvas();
+
+          if (results.landmarks && results.landmarks.length > 0) {
+            const landmarks = results.landmarks[0];
+            drawLandmarks(landmarks);
+
+            const closeness = getClosenessFromLandmarks(landmarks);
+            updateSound(closeness);
+          } else {
+            updateSound(0);
+            statusEl.textContent = "手が見つかっていません";
+          }
+        }
+      }
+
+      requestAnimationFrame(predict);
+    }
+
+    startButton.addEventListener("click", async () => {
+      try {
+        startButton.disabled = true;
+        startButton.textContent = "起動中…";
+
+        await createHandLandmarker();
+        await setupCamera();
+        await startAudio();
+
+        running = true;
+        startButton.textContent = "起動済み";
+        statusEl.textContent = "手を画面に近づけてみてください";
+        predict();
+      } catch (error) {
+        console.error(error);
+        statusEl.textContent = "起動に失敗しました。下のトラブル対処を見てください。";
+        startButton.disabled = false;
+        startButton.textContent = "開始";
+      }
+    });
+
+    window.addEventListener("resize", resizeCanvas);
+  </script>
+</body>
+</html>
